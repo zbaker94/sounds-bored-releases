@@ -1,0 +1,216 @@
+name: Release
+
+on:
+  repository_dispatch:
+    types: [release]
+
+permissions:
+  contents: write
+
+jobs:
+  # ─── Phase 1: Version bump + draft release ────────────────────────────────
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_id: ${{ steps.create-release.outputs.release_id }}
+      release_notes_full: ${{ steps.capture-notes.outputs.release_notes_full }}
+      release_notes_summary: ${{ steps.capture-notes.outputs.release_notes_summary }}
+
+    steps:
+      - name: Checkout private repo
+        uses: actions/checkout@v4
+        with:
+          repository: zbaker94/sounds-bored
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: master
+          fetch-depth: 0
+
+      - name: Extract version from tag
+        id: version
+        run: echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+        env:
+          TAG: ${{ github.event.client_payload.tag }}
+
+      - name: Extract release notes from master
+        run: |
+          git fetch origin master
+          git show origin/master:CHANGELOG.md > CHANGELOG.md
+          node scripts/changelog-release-notes.cjs
+          git restore CHANGELOG.md
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Capture release notes as job outputs
+        id: capture-notes
+        run: |
+          {
+            echo "release_notes_full<<NOTES_DELIM"
+            echo "$RELEASE_NOTES_FULL"
+            echo "NOTES_DELIM"
+          } >> $GITHUB_OUTPUT
+          {
+            echo "release_notes_summary<<NOTES_DELIM"
+            echo "$RELEASE_NOTES_SUMMARY"
+            echo "NOTES_DELIM"
+          } >> $GITHUB_OUTPUT
+
+      - name: Bump package.json
+        run: node -e "const fs=require('fs'),p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version=process.env.VERSION;fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Bump src-tauri/tauri.conf.json
+        run: node -e "const fs=require('fs'),p=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8'));p.version=process.env.VERSION;fs.writeFileSync('src-tauri/tauri.conf.json',JSON.stringify(p,null,2)+'\n')"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Bump src-tauri/Cargo.toml
+        run: sed -i "s/^version = \".*\"/version = \"$VERSION\"/" src-tauri/Cargo.toml
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Update Cargo.lock
+        run: cd src-tauri && cargo generate-lockfile
+
+      - name: Commit version bump to private repo master
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+          git commit -m "chore: bump version to $VERSION [skip ci]"
+          git pull --rebase origin master
+          git push origin HEAD:master
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Create draft release
+        id: create-release
+        run: |
+          gh release create "$TAG" \
+            --draft \
+            --title "SoundsBored $VERSION" \
+            --notes "$NOTES" \
+            --repo zbaker94/sounds-bored-releases
+          RELEASE_ID=$(gh api repos/zbaker94/sounds-bored-releases/releases/tags/$TAG --jq .id)
+          echo "release_id=$RELEASE_ID" >> $GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.client_payload.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          NOTES: ${{ steps.capture-notes.outputs.release_notes_full }}
+
+  # ─── Phase 2: Platform builds (parallel) ─────────────────────────────────
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout private repo
+        uses: actions/checkout@v4
+        with:
+          repository: zbaker94/sounds-bored
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: master
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
+
+      - name: Download sidecar binaries
+        shell: bash
+        run: bash scripts/download-yt-dlp.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Build and upload release artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        with:
+          args: --target ${{ matrix.target }}
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          tagName: ${{ github.event.client_payload.tag }}
+          releaseName: "SoundsBored ${{ needs.prepare.outputs.version }}"
+          releaseBody: ${{ needs.prepare.outputs.release_notes_full }}
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
+
+  # ─── Phase 3: Publish release + itch.io ──────────────────────────────────
+  finalize:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Publish draft release
+        run: gh release edit "${{ github.event.client_payload.tag }}" --draft=false --repo zbaker94/sounds-bored-releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download release artifacts for itch.io
+        run: |
+          gh release download "${{ github.event.client_payload.tag }}" \
+            --dir release-artifacts \
+            --repo zbaker94/sounds-bored-releases \
+            --pattern "*.exe" \
+            --pattern "*.dmg" \
+            --pattern "*.AppImage"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload builds to itch.io
+        uses: Ayowel/butler-to-itch@v1
+        with:
+          butler_key: ${{ secrets.BUTLER_API_KEY }}
+          itch_user: zbaker5
+          itch_game: sounds-bored
+          version: ${{ needs.prepare.outputs.version }}
+          files: |
+            windows  release-artifacts/*_x64-setup.exe
+            mac      release-artifacts/*_aarch64.dmg
+            linux    release-artifacts/*_amd64.AppImage
