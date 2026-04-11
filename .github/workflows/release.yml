@@ -90,12 +90,13 @@ jobs:
       - name: Create draft release
         id: create-release
         run: |
-          gh release create "$TAG" \
-            --draft \
-            --title "SoundsBored $VERSION" \
-            --notes "$NOTES" \
-            --repo zbaker94/sounds-bored-releases
-          RELEASE_ID=$(gh api repos/zbaker94/sounds-bored-releases/releases/tags/$TAG --jq .id)
+          RELEASE_ID=$(gh api repos/zbaker94/sounds-bored-releases/releases \
+            --method POST \
+            -f tag_name="$TAG" \
+            -f name="SoundsBored $VERSION" \
+            -f body="$NOTES" \
+            -F draft=true \
+            --jq .id)
           echo "release_id=$RELEASE_ID" >> $GITHUB_OUTPUT
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
