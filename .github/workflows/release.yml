@@ -73,8 +73,14 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Update Cargo.lock
-        run: cd src-tauri && cargo generate-lockfile
+      - name: Sync workspace version into Cargo.lock
+        # `--workspace` updates only the workspace member's own version entry and
+        # leaves every dependency pinned to the committed lockfile. Regenerating
+        # the whole lock (`cargo generate-lockfile`) made each release resolve
+        # latest-compatible deps, so a same-day upstream regression could break a
+        # build that had nothing to do with our changes — see zune-core 0.5.2,
+        # published and yanked inside the v1.6.1-rc.5 build window.
+        run: cd src-tauri && cargo update --workspace
 
       - name: Commit version bump to private repo master
         run: |
@@ -83,8 +89,8 @@ jobs:
           git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
           git diff --staged --quiet || git commit -m "chore: bump version to $VERSION [skip ci]"
           # --autostash handles any transient working-tree changes (e.g. cargo
-          # generate-lockfile touching files outside the explicit `git add` set,
-          # or CRLF normalization on Windows-edited files) so the rebase doesn't
+          # touching files outside the explicit `git add` set, or CRLF
+          # normalization on Windows-edited files) so the rebase doesn't
           # abort with "cannot pull with rebase: You have unstaged changes."
           git pull --rebase --autostash origin master
           git diff origin/master..HEAD --quiet || git push origin HEAD:master
